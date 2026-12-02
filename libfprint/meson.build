@@ -155,7 +155,10 @@ driver_sources = {
           'drivers/goodixtls/goodix52xd_proto.c',
         ],
     'goodixtls53xd' :
-        [ 'drivers/goodixtls/goodix53xd.c' ],
+        [
+          'drivers/goodixtls/goodix53xd.c',
+          'drivers/goodixtls/goodix53xd_match.c',
+        ],
     'fpcmoc' :
         [ 'drivers/fpcmoc/fpc.c' ],
     'realtek' :

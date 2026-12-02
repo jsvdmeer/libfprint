@@ -41,6 +41,7 @@
 #include "goodix.h"
 #include "goodix_proto.h"
 #include "goodix53xd.h"
+#include "goodix53xd_match.h"
 
 #include <math.h>
 
@@ -67,6 +68,18 @@
 #define GOODIX53XD_MIN_COVER_PCT_DEFAULT 40   // covered blocks needed for a finger
 #define GOODIX53XD_FDT_TIMEOUT_MS 1500
 #define GOODIX53XD_OFF_POLL_MS 100
+// Contact gets firmer during the first few hundred ms; capture after that.
+#define GOODIX53XD_SETTLE_MS_DEFAULT 250
+
+// Correlation matcher (see goodix53xd_match.c)
+#define GOODIX53XD_SAMPLE_KEY "goodix53xd-sample"
+#define GOODIX53XD_PRINT_VERSION 1
+#define GOODIX53XD_ENROLL_STAGES 20
+#define GOODIX53XD_MAX_SAMPLES 30
+#define GOODIX53XD_MIN_COVERAGE 1500          // contact pixels for a usable scan
+#define GOODIX53XD_MIN_OVERLAP 1200           // pixels in common for a match
+#define GOODIX53XD_FULL_OVERLAP 3500          // smaller overlaps are discounted
+#define GOODIX53XD_MATCH_THRESHOLD_DEFAULT 60 // percent correlation
 
 typedef unsigned short Goodix53xdPix;
 
@@ -78,6 +91,7 @@ struct _FpiDeviceGoodixTls53XD {
   FpiSsm* scan_ssm;
   gboolean finger_reported;
   gboolean waiting_finger_off;
+  gboolean settling;          // finger seen, waiting for firm contact
   gboolean deactivating;
 
   // Last frame seen without a finger: the sensor's fixed pattern.
@@ -689,6 +703,7 @@ static void scan_on_read_img(FpDevice* dev, guint8* data, guint16 len,
 
     if (self->waiting_finger_off) {
         if (finger) {
+            goodix53xd_dump(frame, "hold");
             // Still on the sensor: poll again after a short pause.
             fpi_ssm_jump_to_state_delayed(ssm, SCAN_STAGE_SWITCH_TO_FDT_MODE,
                                           GOODIX53XD_OFF_POLL_MS);
@@ -707,10 +722,25 @@ static void scan_on_read_img(FpDevice* dev, guint8* data, guint16 len,
             memcpy(self->background, frame, sizeof(self->background));
             self->has_background = TRUE;
         }
-        // Spurious FDT trigger or a too light touch: re-arm silently.
+        // Spurious FDT trigger, a too light touch, or the finger left while
+        // settling: re-arm silently.
+        self->settling = FALSE;
         fpi_ssm_jump_to_state(ssm, SCAN_STAGE_SWITCH_TO_FDT_DOWN);
         return;
     }
+
+    if (!self->settling) {
+        const guint settle_ms =
+            goodix53xd_env_uint("GOODIX53XD_SETTLE_MS", GOODIX53XD_SETTLE_MS_DEFAULT);
+
+        if (settle_ms > 0) {
+            goodix53xd_dump(frame, "touch");
+            self->settling = TRUE;
+            fpi_ssm_jump_to_state_delayed(ssm, SCAN_STAGE_SWITCH_TO_FDT_MODE, settle_ms);
+            return;
+        }
+    }
+    self->settling = FALSE;
 
     goodix53xd_dump(frame, "finger");
     if (self->has_background)
@@ -719,7 +749,14 @@ static void scan_on_read_img(FpDevice* dev, guint8* data, guint16 len,
     self->finger_reported = TRUE;
     fpi_image_device_report_finger_status(img_dev, TRUE);
     fpi_ssm_next_state(ssm);
-    fpi_image_device_image_captured(img_dev, goodix53xd_image_from_frame(self, frame));
+    {
+        FpImage* img = goodix53xd_image_from_frame(self, frame);
+        guint8* sample = g_malloc(G53_SAMPLE_SIZE);
+
+        g53_sample_from_frame(frame, sample);
+        g_object_set_data_full(G_OBJECT(img), GOODIX53XD_SAMPLE_KEY, sample, g_free);
+        fpi_image_device_image_captured(img_dev, img);
+    }
 }
 
 static void scan_get_img(FpDevice* dev, FpiSsm* ssm)
@@ -794,7 +831,7 @@ static void scan_run_state(FpiSsm* ssm, FpDevice* dev)
     switch (fpi_ssm_get_cur_state(ssm)) {
     case SCAN_STAGE_SWITCH_TO_FDT_DOWN:
         // Finger-off polling skips FDT: sample the sensor directly.
-        if (self->waiting_finger_off) {
+        if (self->waiting_finger_off || self->settling) {
             fpi_ssm_jump_to_state(ssm, SCAN_STAGE_SWITCH_TO_FDT_MODE);
             break;
         }
@@ -835,6 +872,7 @@ static void scan_complete(FpiSsm* ssm, FpDevice* dev, GError* error)
 
         self->waiting_finger_off = FALSE;
         self->finger_reported = FALSE;
+        self->settling = FALSE;
 
         if (cancelled && (self->deactivating || fpi_device_action_is_cancelled(dev))) {
             g_clear_error(&error);
@@ -850,6 +888,7 @@ static void scan_complete(FpiSsm* ssm, FpDevice* dev, GError* error)
 static void scan_start(FpiDeviceGoodixTls53XD* self, gboolean finger_off)
 {
     self->waiting_finger_off = finger_off;
+    self->settling = FALSE;
     self->deactivating = FALSE;
     self->scan_ssm = fpi_ssm_new(FP_DEVICE(self), scan_run_state, SCAN_STAGE_NUM);
     fpi_ssm_start(self->scan_ssm, scan_complete);
@@ -874,6 +913,7 @@ static void goodix53xd_reset_state(FpiDeviceGoodixTls53XD* self)
 {
     self->finger_reported = FALSE;
     self->waiting_finger_off = FALSE;
+    self->settling = FALSE;
 }
 
 static void dev_init(FpImageDevice *img_dev) {
@@ -940,6 +980,122 @@ static void dev_deactivate(FpImageDevice *img_dev) {
     fpi_image_device_deactivate_complete(img_dev, error);
 }
 
+// ---- MATCHER SECTION START ----
+
+// Print data: (q version, ay samples), samples are G53_SAMPLE_SIZE each.
+static GVariant* goodix53xd_samples_variant(const guint8* data, gsize len)
+{
+    return g_variant_new("(q@ay)", GOODIX53XD_PRINT_VERSION,
+                         g_variant_new_fixed_array(G_VARIANT_TYPE_BYTE, data, len, 1));
+}
+
+// Returns a copy of the samples stored in @print, or NULL if it has none.
+static guint8* goodix53xd_print_samples(FpPrint* print, guint* n_samples)
+{
+    g_autoptr(GVariant) data = NULL;
+    g_autoptr(GVariant) bytes = NULL;
+    FpiPrintType type;
+    const guint8* raw;
+    guint16 version;
+    gsize len;
+
+    *n_samples = 0;
+    g_object_get(print, "fpi-type", &type, "fpi-data", &data, NULL);
+    if (type != FPI_PRINT_RAW || !data ||
+        !g_variant_is_of_type(data, G_VARIANT_TYPE("(qay)")))
+        return NULL;
+
+    g_variant_get(data, "(q@ay)", &version, &bytes);
+    raw = g_variant_get_fixed_array(bytes, &len, 1);
+    if (version != GOODIX53XD_PRINT_VERSION || len == 0 || len % G53_SAMPLE_SIZE)
+        return NULL;
+
+    *n_samples = len / G53_SAMPLE_SIZE;
+    return g_memdup2(raw, len);
+}
+
+static gboolean dev_print_from_image(FpImageDevice* dev, FpImage* image,
+                                     FpPrint* print, GError** error)
+{
+    const guint8* sample = g_object_get_data(G_OBJECT(image), GOODIX53XD_SAMPLE_KEY);
+    guint coverage;
+
+    if (!sample) {
+        g_set_error(error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL,
+                    "Captured image carries no matcher sample");
+        return FALSE;
+    }
+
+    coverage = g53_sample_coverage(sample);
+    fp_dbg("sample coverage %u px", coverage);
+    if (coverage < GOODIX53XD_MIN_COVERAGE) {
+        g_propagate_error(error, fpi_device_retry_new(FP_DEVICE_RETRY_CENTER_FINGER));
+        return FALSE;
+    }
+
+    g_object_set(print, "fpi-data",
+                 goodix53xd_samples_variant(sample, G53_SAMPLE_SIZE), NULL);
+    return TRUE;
+}
+
+static void dev_print_merge(FpImageDevice* dev, FpPrint* enroll_print, FpPrint* sample)
+{
+    guint n_old, n_new, keep;
+    g_autofree guint8* old = goodix53xd_print_samples(enroll_print, &n_old);
+    g_autofree guint8* add = goodix53xd_print_samples(sample, &n_new);
+    g_autofree guint8* all = NULL;
+
+    if (!add)
+        return;
+
+    // Keep the newest samples if there are too many.
+    keep = MIN(n_old, GOODIX53XD_MAX_SAMPLES - n_new);
+    all = g_malloc((gsize) (keep + n_new) * G53_SAMPLE_SIZE);
+    if (keep)
+        memcpy(all, old + (gsize) (n_old - keep) * G53_SAMPLE_SIZE,
+               (gsize) keep * G53_SAMPLE_SIZE);
+    memcpy(all + (gsize) keep * G53_SAMPLE_SIZE, add, (gsize) n_new * G53_SAMPLE_SIZE);
+
+    g_object_set(enroll_print, "fpi-data",
+                 goodix53xd_samples_variant(all, (gsize) (keep + n_new) * G53_SAMPLE_SIZE),
+                 NULL);
+}
+
+static FpiMatchResult dev_match(FpImageDevice* dev, FpPrint* template,
+                                FpPrint* print, GError** error)
+{
+    const gfloat threshold =
+        goodix53xd_env_uint("GOODIX53XD_MATCH_THRESHOLD",
+                            GOODIX53XD_MATCH_THRESHOLD_DEFAULT) / 100.f;
+    guint n_tmpl, n_probe;
+    g_autofree guint8* tmpl = goodix53xd_print_samples(template, &n_tmpl);
+    g_autofree guint8* probe = goodix53xd_print_samples(print, &n_probe);
+    gint64 start;
+    gfloat score;
+
+    if (!tmpl) {
+        // E.g. an NBIS print from before this matcher: it can never match.
+        // Not an error, so identify (and fprintd's duplicate check) can go on.
+        fp_warn("Enrolled print was made by another matcher, please enroll again");
+        return FPI_MATCH_FAIL;
+    }
+    if (!probe || n_probe != 1) {
+        g_set_error(error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL,
+                    "Scanned print carries no matcher sample");
+        return FPI_MATCH_ERROR;
+    }
+
+    start = g_get_monotonic_time();
+    score = g53_match(tmpl, n_tmpl, probe, GOODIX53XD_MIN_OVERLAP,
+                      GOODIX53XD_FULL_OVERLAP, threshold);
+    fp_info("match score %.3f, threshold %.2f, %u enrolled samples, %" G_GINT64_FORMAT " ms",
+            score, threshold, n_tmpl, (g_get_monotonic_time() - start) / 1000);
+
+    return score >= threshold ? FPI_MATCH_SUCCESS : FPI_MATCH_FAIL;
+}
+
+// ---- MATCHER SECTION END ----
+
 // ---- DEV SECTION END ----
 
 static void fpi_device_goodixtls53xd_init(FpiDeviceGoodixTls53XD* self)
@@ -977,7 +1133,7 @@ static void fpi_device_goodixtls53xd_class_init(
 
   dev_class->scan_type = FP_SCAN_TYPE_PRESS;
 
-  img_dev_class->bz3_threshold = 24;
+  dev_class->nr_enroll_stages = GOODIX53XD_ENROLL_STAGES;
   img_dev_class->img_width = GOODIX53XD_IMAGE_WIDTH;
   img_dev_class->img_height = GOODIX53XD_IMAGE_HEIGHT;
 
@@ -986,6 +1142,9 @@ static void fpi_device_goodixtls53xd_class_init(
   img_dev_class->activate = dev_activate;
   img_dev_class->change_state = dev_change_state;
   img_dev_class->deactivate = dev_deactivate;
+  img_dev_class->img_print_from_image = dev_print_from_image;
+  img_dev_class->img_print_merge = dev_print_merge;
+  img_dev_class->img_match = dev_match;
 
   fpi_device_class_auto_initialize_features(dev_class);
 }

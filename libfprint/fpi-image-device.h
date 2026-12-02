@@ -21,6 +21,7 @@
 
 #include "fpi-device.h"
 #include "fp-image-device.h"
+#include "fpi-print.h"
 
 /**
  * FpiImageDeviceState:
@@ -84,6 +85,12 @@ typedef enum {
  * @change_state: Notification about the current device state (i.e. waiting for
  *   finger or image capture). Implementing this is optional, it can e.g. be
  *   used to flash an LED when waiting for a finger.
+ * @img_print_from_image: Optional driver specific matching, for sensors too
+ *   small for NBIS minutiae matching. Fill the (%FPI_PRINT_RAW) @print from a
+ *   captured @image. Must be set together with @img_print_merge and
+ *   @img_match.
+ * @img_print_merge: Add the data of a single scan @sample to @enroll_print.
+ * @img_match: Compare a scanned @print against an enrolled @template.
  *
  * These are the main entry points for drivers to implement. Drivers may not
  * implement all of these entry points if they do not support the operation
@@ -114,6 +121,18 @@ struct _FpImageDeviceClass
   void          (*change_state) (FpImageDevice      *dev,
                                  FpiImageDeviceState state);
   void          (*deactivate)   (FpImageDevice *dev);
+
+  gboolean       (*img_print_from_image) (FpImageDevice *dev,
+                                          FpImage       *image,
+                                          FpPrint       *print,
+                                          GError       **error);
+  void           (*img_print_merge)      (FpImageDevice *dev,
+                                          FpPrint       *enroll_print,
+                                          FpPrint       *sample);
+  FpiMatchResult (*img_match)            (FpImageDevice *dev,
+                                          FpPrint       *template,
+                                          FpPrint       *print,
+                                          GError       **error);
 };
 
 void fpi_image_device_set_bz3_threshold (FpImageDevice *self,
