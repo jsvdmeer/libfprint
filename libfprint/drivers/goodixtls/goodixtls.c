@@ -172,7 +172,9 @@ gboolean goodix_tls_server_deinit(GoodixTlsServer* self, GError** error)
     if (self->sock_fd >= 0)
         shutdown(self->sock_fd, SHUT_RDWR);
 
+    fp_dbg("tls deinit: sockets shut down");
     if (g_atomic_int_get(&self->serve_thread_started)) {
+        fp_dbg("tls deinit: joining serve thread");
         gint ret = pthread_join(self->serve_thread, NULL);
 
         if (ret != 0) {
@@ -184,14 +186,20 @@ gboolean goodix_tls_server_deinit(GoodixTlsServer* self, GError** error)
         g_atomic_int_set(&self->serve_thread_started, FALSE);
     }
 
+    fp_dbg("tls deinit: ssl shutdown");
     if (self->ssl_layer) {
+        /* The sockets are already shut down: do not try to exchange a
+         * close_notify with the device, that can block forever. */
+        SSL_set_quiet_shutdown(self->ssl_layer, 1);
         SSL_shutdown(self->ssl_layer);
+        fp_dbg("tls deinit: ssl shutdown done");
         SSL_free(self->ssl_layer);
         self->ssl_layer = NULL;
     }
 
     goodix_tls_close_fd(&self->client_fd);
     goodix_tls_close_fd(&self->sock_fd);
+    fp_dbg("tls deinit: sockets closed");
 
     if (self->ssl_ctx) {
         SSL_CTX_free(self->ssl_ctx);

@@ -33,6 +33,8 @@
 #define FP_COMPONENT "goodixtls53xd"
 
 #include <glib.h>
+#include <glib/gstdio.h>
+#include <sys/stat.h>
 #include <string.h>
 
 #include "drivers_api.h"
@@ -49,8 +51,22 @@
 // For every 4 pixels there are 6 bytes and there are 8 extra start bytes and 5
 // extra end
 #define GOODIX53XD_RAW_FRAME_SIZE                                               \
-    (GOODIX53XD_HEIGHT * GOODIX53XD_SCAN_WIDTH) / 4 * 6
-#define GOODIX53XD_CAP_FRAMES 10 // Number of frames we capture per swipe
+    ((GOODIX53XD_HEIGHT * GOODIX53XD_SCAN_WIDTH) / 4 * 6)
+
+#define GOODIX53XD_IMAGE_SCALE 2
+#define GOODIX53XD_IMAGE_WIDTH (GOODIX53XD_WIDTH * GOODIX53XD_IMAGE_SCALE)
+#define GOODIX53XD_IMAGE_HEIGHT (GOODIX53XD_HEIGHT * GOODIX53XD_IMAGE_SCALE)
+
+// Software finger detection, see the scan section. Overridable through the
+// environment of fprintd for calibration.
+#define GOODIX53XD_BLOCK 8                    // block edge in pixels
+// Measured on a 27c6:538d: empty sensor mean ~3945 / grad ~79,
+// finger mean ~1700 / grad ~171 (12-bit pixels).
+#define GOODIX53XD_BLOCK_GRAD_DEFAULT 115     // ridge energy for a "covered" block
+#define GOODIX53XD_BLOCK_MEAN_MAX_DEFAULT 3200 // a covered block is darker than this
+#define GOODIX53XD_MIN_COVER_PCT_DEFAULT 40   // covered blocks needed for a finger
+#define GOODIX53XD_FDT_TIMEOUT_MS 1500
+#define GOODIX53XD_OFF_POLL_MS 100
 
 typedef unsigned short Goodix53xdPix;
 
@@ -59,9 +75,14 @@ struct _FpiDeviceGoodixTls53XD {
 
   guint8* otp;
 
-  GSList* frames;
+  FpiSsm* scan_ssm;
+  gboolean finger_reported;
+  gboolean waiting_finger_off;
+  gboolean deactivating;
 
-  Goodix53xdPix empty_img[GOODIX53XD_FRAME_SIZE];
+  // Last frame seen without a finger: the sensor's fixed pattern.
+  Goodix53xdPix background[GOODIX53XD_FRAME_SIZE];
+  gboolean has_background;
 };
 
 G_DECLARE_FINAL_TYPE(FpiDeviceGoodixTls53XD, fpi_device_goodixtls53xd, FPI,
@@ -97,10 +118,15 @@ static void check_none(FpDevice *dev, gpointer user_data, GError *error) {
 static const guint8 *
 goodix53xd_get_tls_psk (FpDevice *dev, guint16 *length)
 {
-  if (length)
-    *length = sizeof (goodix_53xd_psk_0);
+  /* goodix_53xd_psk_0 is the *hash* of the PSK that the device reports and
+   * check_preset_psk_read() compares against. The TLS PSK itself is the one
+   * that was flashed with goodix-fp-dump: 32 zero bytes. */
+  static const guint8 tls_psk[32] = { 0 };
 
-  return goodix_53xd_psk_0;
+  if (length)
+    *length = sizeof (tls_psk);
+
+  return tls_psk;
 }
 
 static void check_firmware_version(FpDevice *dev, gchar *firmware,
@@ -355,6 +381,17 @@ static void activate_complete(FpiSsm* ssm, FpDevice* dev, GError* error)
 // -----------------------------------------------------------------------------
 
 // ---- SCAN SECTION START ----
+//
+// Flow per scan:
+//   FDT_DOWN (arm) -> FDT_DOWN (wait, with timeout) -> FDT_MODE -> GET_IMG
+//
+// The finger-detect (FDT) interrupt of this sensor is unreliable: it fires
+// without a finger and an FDT timeout is not proof of "no finger" either.
+// Every captured frame is therefore checked in software for a ridge pattern
+// before it is handed to libfprint. Empty or barely-touched frames are dropped
+// silently and the sensor is re-armed, so no "place finger again" retry is
+// reported for them. After a capture the driver waits until the finger is
+// lifted before the next scan may start.
 
 enum SCAN_STAGES {
     SCAN_STAGE_SWITCH_TO_FDT_DOWN,
@@ -363,6 +400,25 @@ enum SCAN_STAGES {
 
     SCAN_STAGE_NUM,
 };
+
+typedef struct {
+    guint mean;
+    guint grad;          // mean absolute neighbour difference over the frame
+    guint covered;       // blocks whose ridge energy exceeds the threshold
+    guint blocks;        // total number of blocks
+} Goodix53xdFrameStats;
+
+static guint goodix53xd_env_uint(const gchar* name, guint fallback)
+{
+    const gchar* val = g_getenv(name);
+    guint64 parsed;
+
+    if (!val || !*val || !g_ascii_string_to_unsigned(val, 10, 0, G_MAXUINT,
+                                                       &parsed, NULL))
+        return fallback;
+
+    return (guint) parsed;
+}
 
 static void check_none_cmd(FpDevice* dev, guint8* data, guint16 len,
                            gpointer ssm, GError* err)
@@ -374,21 +430,20 @@ static void check_none_cmd(FpDevice* dev, guint8* data, guint16 len,
     fpi_ssm_next_state(ssm);
 }
 
-static unsigned char get_pix(struct fpi_frame_asmbl_ctx* ctx,
-                             struct fpi_frame* frame, unsigned int x,
-                             unsigned int y)
-{
-    return frame->data[x + y * GOODIX53XD_WIDTH];
-}
-
-// Bitdepth is 12, but we have to fit it in a byte
-static unsigned char squash(int v) { return v / 16; }
-
-static void decode_frame(Goodix53xdPix frame[GOODIX53XD_FRAME_SIZE],
-                         const guint8* raw_frame)
+static gboolean decode_frame(Goodix53xdPix frame[GOODIX53XD_FRAME_SIZE],
+                             const guint8* raw_frame, guint16 len,
+                             GError** error)
 {
     Goodix53xdPix uncropped[GOODIX53XD_SCAN_WIDTH * GOODIX53XD_HEIGHT];
     Goodix53xdPix* pix = uncropped;
+
+    if (len < GOODIX53XD_RAW_FRAME_SIZE) {
+        g_set_error(error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_DATA_INVALID,
+                    "Image frame is too short (got %d, expected %d)", len,
+                    GOODIX53XD_RAW_FRAME_SIZE);
+        return FALSE;
+    }
+
     for (int i = 0; i < GOODIX53XD_RAW_FRAME_SIZE; i += 6) {
         const guint8* chunk = raw_frame + i;
         *pix++ = ((chunk[0] & 0xf) << 8) + chunk[1];
@@ -403,225 +458,273 @@ static void decode_frame(Goodix53xdPix frame[GOODIX53XD_FRAME_SIZE],
             frame[x + y * GOODIX53XD_WIDTH] = uncropped[idx];
         }
     }
-}
-static int goodix_cmp_short(const void* a, const void* b)
-{
-    return (int) (*(short*) a - *(short*) b);
+    return TRUE;
 }
 
-static void rotate_frame(Goodix53xdPix frame[GOODIX53XD_FRAME_SIZE])
-{
-    Goodix53xdPix buff[GOODIX53XD_FRAME_SIZE];
-
-    for (int y = 0; y != GOODIX53XD_HEIGHT; ++y) {
-        for (int x = 0; x != GOODIX53XD_WIDTH; ++x) {
-            buff[x * GOODIX53XD_WIDTH + y] = frame[x + y * GOODIX53XD_WIDTH];
-        }
-    }
-    memcpy(frame, buff, GOODIX53XD_FRAME_SIZE);
-}
-static void squash_frame(Goodix53xdPix* frame, guint8* squashed)
-{
-    for (int i = 0; i != GOODIX53XD_FRAME_SIZE; ++i) {
-        squashed[i] = squash(frame[i]);
-    }
-}
-/**
- * @brief Squashes the 12 bit pixels of a raw frame into the 4 bit pixels used
- * by libfprint.
- * @details Borrowed from the elan driver. We reduce frames to
- * within the max and min.
- *
- * @param frame
- * @param squashed
+/*
+ * Ridge energy = mean absolute difference between horizontally and vertically
+ * adjacent pixels. A flat (empty) sensor gives only noise; ridges and valleys
+ * of a finger give a strong signal. Measured per block so a fingertip that
+ * only touches a corner is rejected as well.
  */
-static void squash_frame_linear(Goodix53xdPix* frame, guint8* squashed)
+static gboolean goodix53xd_frame_has_finger(const Goodix53xdPix* frame,
+                                            Goodix53xdFrameStats* stats)
 {
-    Goodix53xdPix min = 0xffff;
-    Goodix53xdPix max = 0;
+    const guint block = GOODIX53XD_BLOCK;
+    const guint bx_n = GOODIX53XD_WIDTH / block;
+    const guint by_n = GOODIX53XD_HEIGHT / block;
+    const guint block_thr =
+        goodix53xd_env_uint("GOODIX53XD_BLOCK_GRAD", GOODIX53XD_BLOCK_GRAD_DEFAULT);
+    const guint mean_max =
+        goodix53xd_env_uint("GOODIX53XD_BLOCK_MEAN_MAX", GOODIX53XD_BLOCK_MEAN_MAX_DEFAULT);
+    const guint min_cover =
+        goodix53xd_env_uint("GOODIX53XD_MIN_COVER_PCT", GOODIX53XD_MIN_COVER_PCT_DEFAULT);
+    guint64 sum = 0, grad_sum = 0;
+    guint grad_n = 0;
 
-    for (int i = 0; i != GOODIX53XD_FRAME_SIZE; ++i) {
-        const Goodix53xdPix pix = frame[i];
-        if (pix < min) {
-            min = pix;
-        }
-        if (pix > max) {
-            max = pix;
+    stats->covered = 0;
+    stats->blocks = bx_n * by_n;
+
+    for (guint by = 0; by != by_n; ++by) {
+        for (guint bx = 0; bx != bx_n; ++bx) {
+            guint64 bgrad = 0, bsum = 0;
+            guint bn = 0;
+
+            for (guint y = by * block; y != (by + 1) * block; ++y) {
+                for (guint x = bx * block; x != (bx + 1) * block; ++x) {
+                    const gint p = frame[x + y * GOODIX53XD_WIDTH];
+
+                    sum += p;
+                    bsum += p;
+                    if (x + 1 < GOODIX53XD_WIDTH) {
+                        bgrad += ABS(p - (gint) frame[x + 1 + y * GOODIX53XD_WIDTH]);
+                        bn++;
+                    }
+                    if (y + 1 < GOODIX53XD_HEIGHT) {
+                        bgrad += ABS(p - (gint) frame[x + (y + 1) * GOODIX53XD_WIDTH]);
+                        bn++;
+                    }
+                }
+            }
+            grad_sum += bgrad;
+            grad_n += bn;
+            if (bn && bgrad / bn >= block_thr &&
+                bsum / (block * block) <= mean_max)
+                stats->covered++;
         }
     }
 
-    for (int i = 0; i != GOODIX53XD_FRAME_SIZE; ++i) {
-        const Goodix53xdPix pix = frame[i];
-        if (pix - min == 0 || max - min == 0) {
-            squashed[i] = 0;
-        }
-        else {
-            squashed[i] = (pix - min) * 0xff / (max - min);
-        }
-    }
+    stats->mean = sum / GOODIX53XD_FRAME_SIZE;
+    stats->grad = grad_n ? grad_sum / grad_n : 0;
+
+    return stats->covered * 100 >= min_cover * stats->blocks;
 }
 
-/**
- * @brief Subtracts the background from the frame
- *
- * @param frame
- * @param background
+#define W GOODIX53XD_WIDTH
+#define H GOODIX53XD_HEIGHT
+
+static int cmp_float(const void* a, const void* b)
+{
+    const float fa = *(const float*) a, fb = *(const float*) b;
+    return (fa > fb) - (fa < fb);
+}
+
+/* Box filter (mean over a k x k window, edges clamped). */
+static void box_filter(const float* in, float* out, int k)
+{
+    const int r = k / 2;
+
+    for (int y = 0; y != H; ++y)
+        for (int x = 0; x != W; ++x) {
+            float sum = 0;
+            int n = 0;
+            for (int yy = MAX(0, y - r); yy <= MIN(H - 1, y + r); ++yy)
+                for (int xx = MAX(0, x - r); xx <= MIN(W - 1, x + r); ++xx) {
+                    sum += in[xx + yy * W];
+                    n++;
+                }
+            out[x + y * W] = sum / n;
+        }
+}
+
+/*
+ * Turn a raw frame into a print image:
+ *  1. subtract the empty-sensor background (fixed pattern noise),
+ *  2. normalise every row on its own (even/odd rows differ in gain, which
+ *     otherwise shows up as horizontal stripes),
+ *  3. light 3x3 smoothing,
+ *  4. local contrast normalisation (11x11, ~2 ridge periods),
+ *  5. stretch 1st..99th percentile, ridges dark, bilinear 2x upscale so the
+ *     ridge spacing suits the NBIS minutiae extractor.
  */
-static gboolean postprocess_frame(Goodix53xdPix frame[GOODIX53XD_FRAME_SIZE],
-                                  Goodix53xdPix background[GOODIX53XD_FRAME_SIZE])
+static FpImage* goodix53xd_image_from_frame(FpiDeviceGoodixTls53XD* self,
+                                            const Goodix53xdPix* frame)
 {
-    int sum = 0;
-    for (int i = 0; i != GOODIX53XD_FRAME_SIZE; ++i) {
-        Goodix53xdPix* og_px = frame + i;
-        Goodix53xdPix bg_px =  background[i];
-            if (bg_px > *og_px) {
-                *og_px = 0;
-            }
-            else {
-                *og_px -= bg_px;
-            }
-            *og_px = MAX(bg_px - *og_px, 0);
-            *og_px = MAX(*og_px - bg_px, 0);
-            sum += *og_px;
-            
+    g_autofree float* d = g_new(float, W * H);
+    g_autofree float* t = g_new(float, W * H);
+    g_autofree float* m = g_new(float, W * H);
+    g_autofree float* sorted = g_new(float, W * H);
+    float row[W], lo, hi;
+    FpImage* img = fp_image_new(GOODIX53XD_IMAGE_WIDTH, GOODIX53XD_IMAGE_HEIGHT);
+
+    for (int i = 0; i != W * H; ++i)
+        d[i] = (self->has_background ? (float) self->background[i] : 4095.f) -
+               (float) frame[i];
+
+    // The outer two rows/columns of a finger frame are unreliable (the outer
+    // one reads as 0): copy the nearest good pixels.
+    for (int x = 0; x != W; ++x) {
+        d[x] = d[x + W] = d[x + 2 * W];
+        d[x + (H - 1) * W] = d[x + (H - 2) * W] = d[x + (H - 3) * W];
     }
-    if (sum == 0) {
-        fp_warn("frame darker than background, finger on scanner during "
-                "calibration?");
+    for (int y = 0; y != H; ++y) {
+        d[y * W] = d[1 + y * W] = d[2 + y * W];
+        d[W - 1 + y * W] = d[W - 2 + y * W] = d[W - 3 + y * W];
     }
-    return sum != 0;
+
+    for (int y = 0; y != H; ++y) {
+        float med, mad;
+
+        memcpy(row, d + y * W, sizeof(row));
+        qsort(row, W, sizeof(float), cmp_float);
+        med = (row[W / 2 - 1] + row[W / 2]) / 2;
+        for (int x = 0; x != W; ++x)
+            row[x] = fabsf(d[x + y * W] - med);
+        qsort(row, W, sizeof(float), cmp_float);
+        mad = (row[W / 2 - 1] + row[W / 2]) / 2 + 1;
+        for (int x = 0; x != W; ++x)
+            d[x + y * W] = (d[x + y * W] - med) / mad;
+    }
+
+    box_filter(d, t, 3);
+
+    box_filter(t, m, 11);
+    for (int i = 0; i != W * H; ++i)
+        d[i] = (t[i] - m[i]) * (t[i] - m[i]);
+    box_filter(d, sorted, 11);   // local variance
+    for (int i = 0; i != W * H; ++i)
+        d[i] = (t[i] - m[i]) / (sqrtf(sorted[i]) + 1e-3f);
+
+    memcpy(sorted, d, sizeof(float) * W * H);
+    qsort(sorted, W * H, sizeof(float), cmp_float);
+    lo = sorted[W * H / 100];
+    hi = sorted[W * H - 1 - W * H / 100];
+    if (hi <= lo)
+        hi = lo + 1;
+
+    for (int y = 0; y != GOODIX53XD_IMAGE_HEIGHT; ++y) {
+        const float fy = MIN((y + 0.5f) / GOODIX53XD_IMAGE_SCALE - 0.5f, H - 1.f);
+        const int y0 = MAX(0, (int) floorf(fy)), y1 = MIN(H - 1, y0 + 1);
+        const float wy = MAX(0.f, fy - y0);
+
+        for (int x = 0; x != GOODIX53XD_IMAGE_WIDTH; ++x) {
+            const float fx = MIN((x + 0.5f) / GOODIX53XD_IMAGE_SCALE - 0.5f, W - 1.f);
+            const int x0 = MAX(0, (int) floorf(fx)), x1 = MIN(W - 1, x0 + 1);
+            const float wx = MAX(0.f, fx - x0);
+            const float v = (1 - wy) * ((1 - wx) * d[x0 + y0 * W] + wx * d[x1 + y0 * W]) +
+                            wy * ((1 - wx) * d[x0 + y1 * W] + wx * d[x1 + y1 * W]);
+            const float n = CLAMP((v - lo) / (hi - lo), 0.f, 1.f);
+
+            // Finger contact (ridges) gives high values: draw them dark.
+            img->data[x + y * img->width] = (guint8) (255.f - n * 255.f);
+        }
+    }
+
+    return img;
 }
 
-typedef struct _frame_processing_info {
-    FpiDeviceGoodixTls53XD* dev;
-    GSList** frames;
+#undef W
+#undef H
 
-} frame_processing_info;
-
-static void process_frame(Goodix53xdPix* raw_frame, frame_processing_info* info)
+/* Debug: GOODIX53XD_DUMP_DIR=<private dir> writes raw 12-bit frames as PGM. */
+static void goodix53xd_dump(const Goodix53xdPix* frame, const gchar* name)
 {
-    struct fpi_frame* frame =
-        g_malloc(GOODIX53XD_FRAME_SIZE + sizeof(struct fpi_frame));
-    //postprocess_frame(raw_frame, info->dev->empty_img);
-    squash_frame_linear(raw_frame, frame->data);
+    const gchar* dir = g_getenv("GOODIX53XD_DUMP_DIR");
+    g_autofree gchar* path = NULL;
+    g_autoptr(GString) out = NULL;
+    GStatBuf st;
 
-    *(info->frames) = g_slist_append(*(info->frames), frame);
-}
+    if (!dir || !*dir || g_stat(dir, &st) < 0 || !S_ISDIR(st.st_mode) ||
+        (st.st_mode & 077) != 0)
+        return;
 
-static void save_frame(FpiDeviceGoodixTls53XD* self, guint8* raw)
-{
-    Goodix53xdPix* frame = malloc(GOODIX53XD_FRAME_SIZE * sizeof(Goodix53xdPix));
-    decode_frame(frame, raw);
-    self->frames = g_slist_append(self->frames, frame);
+    path = g_strdup_printf("%s/%" G_GINT64_FORMAT "-%s.pgm", dir,
+                           g_get_real_time() / 1000, name);
+    out = g_string_new(NULL);
+    g_string_append_printf(out, "P5\n%d %d\n4095\n", GOODIX53XD_WIDTH,
+                           GOODIX53XD_HEIGHT);
+    for (guint i = 0; i != GOODIX53XD_FRAME_SIZE; ++i) {
+        guint16 be = GUINT16_TO_BE(MIN(frame[i], 4095));
+        g_string_append_len(out, (const gchar*) &be, 2);
+    }
+    g_file_set_contents_full(path, out->str, out->len,
+                             G_FILE_SET_CONTENTS_CONSISTENT, 0600, NULL);
 }
 
 static void scan_on_read_img(FpDevice* dev, guint8* data, guint16 len,
                              gpointer ssm, GError* err)
 {
+    FpiDeviceGoodixTls53XD* self = FPI_DEVICE_GOODIXTLS53XD(dev);
+    FpImageDevice* img_dev = FP_IMAGE_DEVICE(dev);
+    g_autofree Goodix53xdPix* frame = NULL;
+    Goodix53xdFrameStats stats = { 0 };
+    GError* frame_error = NULL;
+    gboolean finger;
+
     if (err) {
         fpi_ssm_mark_failed(ssm, err);
         return;
     }
 
-    if (len < GOODIX53XD_RAW_FRAME_SIZE) {
-        fpi_ssm_mark_failed(ssm,
-                            g_error_new(FP_DEVICE_ERROR,
-                                        FP_DEVICE_ERROR_DATA_INVALID,
-                                        "Image frame is too short (got %d, expected %d)",
-                                        len, GOODIX53XD_RAW_FRAME_SIZE));
+    frame = g_new(Goodix53xdPix, GOODIX53XD_FRAME_SIZE);
+    if (!decode_frame(frame, data, len, &frame_error)) {
+        fpi_ssm_mark_failed(ssm, frame_error);
         return;
     }
 
-    FpiDeviceGoodixTls53XD* self = FPI_DEVICE_GOODIXTLS53XD(dev);
-    save_frame(self, data);
-    if (g_slist_length(self->frames) <= GOODIX53XD_CAP_FRAMES) {
-        fpi_ssm_jump_to_state(ssm, SCAN_STAGE_SWITCH_TO_FDT_MODE);
-    }
-    else {
-        GSList* raw_frames = g_slist_nth(self->frames, 1);
+    finger = goodix53xd_frame_has_finger(frame, &stats);
+    fp_dbg("frame stats (%s): mean=%u grad=%u covered=%u/%u finger=%d",
+           self->waiting_finger_off ? "await-off" : "await-on", stats.mean,
+           stats.grad, stats.covered, stats.blocks, finger);
 
-        FpImageDevice* img_dev = FP_IMAGE_DEVICE(dev);
-        struct fpi_frame_asmbl_ctx assembly_ctx;
-        assembly_ctx.frame_width = GOODIX53XD_WIDTH;
-        assembly_ctx.frame_height = GOODIX53XD_HEIGHT;
-        assembly_ctx.image_width = GOODIX53XD_WIDTH*3;
-        assembly_ctx.get_pixel = get_pix;
-
-        GSList* frames = NULL;
-        frame_processing_info pinfo = {.dev = self, .frames = &frames};
-
-        g_slist_foreach(raw_frames, (GFunc) process_frame, &pinfo);
-        frames = g_slist_reverse(frames);
-
-        fpi_do_movement_estimation(&assembly_ctx, frames);
-        FpImage* img = fpi_assemble_frames(&assembly_ctx, frames);
-
-        g_slist_free_full(frames, g_free);
-        g_slist_free_full(self->frames, g_free);
-        self->frames = g_slist_alloc();
-
-        fpi_image_device_image_captured(img_dev, img);
-
-
-        fpi_image_device_report_finger_status(img_dev, FALSE);
-
+    if (self->waiting_finger_off) {
+        if (finger) {
+            // Still on the sensor: poll again after a short pause.
+            fpi_ssm_jump_to_state_delayed(ssm, SCAN_STAGE_SWITCH_TO_FDT_MODE,
+                                          GOODIX53XD_OFF_POLL_MS);
+            return;
+        }
+        self->waiting_finger_off = FALSE;
+        self->finger_reported = FALSE;
         fpi_ssm_next_state(ssm);
-    }
-}
-
-enum scan_empty_img_state {
-    SCAN_EMPTY_NAV0,
-    SCAN_EMPTY_GET_IMG,
-
-    SCAN_EMPTY_NUM,
-};
-
-static void on_scan_empty_img(FpDevice* dev, guint8* data, guint16 length,
-                              gpointer ssm, GError* error)
-{
-    if (error) {
-        fpi_ssm_mark_failed(ssm, error);
+        fpi_image_device_report_finger_status(img_dev, FALSE);
         return;
     }
-    if (length < GOODIX53XD_RAW_FRAME_SIZE) {
-        fpi_ssm_mark_failed(ssm,
-                            g_error_new(FP_DEVICE_ERROR,
-                                        FP_DEVICE_ERROR_DATA_INVALID,
-                                        "Empty image frame is too short (got %d, expected %d)",
-                                        length, GOODIX53XD_RAW_FRAME_SIZE));
+
+    if (!finger) {
+        // Remember truly empty frames (no covered block) as background.
+        if (stats.covered == 0) {
+            memcpy(self->background, frame, sizeof(self->background));
+            self->has_background = TRUE;
+        }
+        // Spurious FDT trigger or a too light touch: re-arm silently.
+        fpi_ssm_jump_to_state(ssm, SCAN_STAGE_SWITCH_TO_FDT_DOWN);
         return;
     }
-    FpiDeviceGoodixTls53XD* self = FPI_DEVICE_GOODIXTLS53XD(dev);
-    decode_frame(self->empty_img, data);
+
+    goodix53xd_dump(frame, "finger");
+    if (self->has_background)
+        goodix53xd_dump(self->background, "background");
+
+    self->finger_reported = TRUE;
+    fpi_image_device_report_finger_status(img_dev, TRUE);
     fpi_ssm_next_state(ssm);
-}
-static void scan_empty_run(FpiSsm* ssm, FpDevice* dev)
-{
-
-    switch (fpi_ssm_get_cur_state(ssm)) {
-    case SCAN_EMPTY_NAV0:
-        goodix_send_nav_0(dev, check_none_cmd, ssm);
-        break;
-
-    case SCAN_EMPTY_GET_IMG: {
-        FpImageDevice* img_dev = FP_IMAGE_DEVICE(dev);
-        FpiDeviceGoodixTls53XD* self = FPI_DEVICE_GOODIXTLS53XD(img_dev);
-        guint8 payload[] = {0x41, 0x03, self->otp[26], 0x00, self->otp[26] - 6, 0x00, self->otp[45], 0x00, self->otp[45] - 4, 0x00};
-        goodix_tls_read_image(dev, payload, sizeof(payload), on_scan_empty_img, ssm);
-        break;
-    }
-    }
-}
-
-static void scan_empty_img(FpDevice* dev, FpiSsm* ssm)
-{
-    fpi_ssm_start_subsm(ssm, fpi_ssm_new(dev, scan_empty_run, SCAN_EMPTY_NUM));
+    fpi_image_device_image_captured(img_dev, goodix53xd_image_from_frame(self, frame));
 }
 
 static void scan_get_img(FpDevice* dev, FpiSsm* ssm)
 {
-    FpImageDevice* img_dev = FP_IMAGE_DEVICE(dev);
-    FpiDeviceGoodixTls53XD* self = FPI_DEVICE_GOODIXTLS53XD(img_dev);
+    FpiDeviceGoodixTls53XD* self = FPI_DEVICE_GOODIXTLS53XD(dev);
     guint8 payload[] = {0x41, 0x03, self->otp[26], 0x00, self->otp[26] - 6, 0x00, self->otp[45], 0x00, self->otp[45] - 4, 0x00};
     goodix_tls_read_image(dev, payload, sizeof(payload), scan_on_read_img, ssm);
 }
@@ -640,21 +743,62 @@ guint8 fdt_switch_state_down_53xd[] = {
     0x88, 0x88, 0x00
 };
 
+static void receive_fdt_down_wait_done(FpDevice* dev, guint8* data,
+                                       guint16 len, gpointer ssm, GError* err)
+{
+    if (err) {
+        if (g_error_matches(err, G_IO_ERROR, G_IO_ERROR_TIMED_OUT) &&
+            !fpi_device_action_is_cancelled(dev)) {
+            // No FDT event: sample the sensor anyway, the software check
+            // decides whether a finger is present.
+            g_error_free(err);
+            fpi_ssm_jump_to_state(ssm, SCAN_STAGE_SWITCH_TO_FDT_MODE);
+            return;
+        }
+        fpi_ssm_mark_failed(ssm, err);
+        return;
+    }
+    fpi_ssm_next_state(ssm);
+}
+
+static void receive_fdt_down_ack(FpDevice* dev, guint8* data, guint16 len,
+                                 gpointer ssm, GError* err)
+{
+    if (err) {
+        fpi_ssm_mark_failed(ssm, err);
+        return;
+    }
+
+    // Second FDT down must send a response (= the finger-down event)
+    fdt_switch_state_down_53xd[26] = 0x01;
+    goodix_send_mcu_switch_to_fdt_down_timeout(
+        dev, (guint8*) fdt_switch_state_down_53xd,
+        sizeof(fdt_switch_state_down_53xd), TRUE, NULL,
+        goodix53xd_env_uint("GOODIX53XD_FDT_TIMEOUT_MS", GOODIX53XD_FDT_TIMEOUT_MS),
+        receive_fdt_down_wait_done, ssm);
+}
+
+static void write_sensor_complete(FpDevice *dev, gpointer user_data, GError *error)
+{
+    if (error) {
+        fpi_ssm_mark_failed(user_data, error);
+        return;
+    }
+    scan_get_img(dev, user_data);
+}
+
 static void scan_run_state(FpiSsm* ssm, FpDevice* dev)
 {
-    FpImageDevice* img_dev = FP_IMAGE_DEVICE(dev);
-    FpiDeviceGoodixTls53XD* self = FPI_DEVICE_GOODIXTLS53XD(img_dev);
-
+    FpiDeviceGoodixTls53XD* self = FPI_DEVICE_GOODIXTLS53XD(dev);
 
     switch (fpi_ssm_get_cur_state(ssm)) {
-
-    case SCAN_STAGE_SWITCH_TO_FDT_MODE:
-        goodix_send_mcu_switch_to_fdt_mode(dev, (guint8*) fdt_switch_state_mode_53xd,
-                                           sizeof(fdt_switch_state_mode_53xd), FALSE, NULL,
-                                           check_none_cmd, ssm);
-        break;
-
     case SCAN_STAGE_SWITCH_TO_FDT_DOWN:
+        // Finger-off polling skips FDT: sample the sensor directly.
+        if (self->waiting_finger_off) {
+            fpi_ssm_jump_to_state(ssm, SCAN_STAGE_SWITCH_TO_FDT_MODE);
+            break;
+        }
+
         // FDT Down Cali
         fdt_switch_state_down_53xd[2] = self->otp[33];
         fdt_switch_state_down_53xd[4] = self->otp[41];
@@ -667,42 +811,35 @@ static void scan_run_state(FpiSsm* ssm, FpDevice* dev)
                                            sizeof(fdt_switch_state_down_53xd), FALSE, NULL,
                                            receive_fdt_down_ack, ssm);
         break;
+
+    case SCAN_STAGE_SWITCH_TO_FDT_MODE:
+        goodix_send_mcu_switch_to_fdt_mode(dev, (guint8*) fdt_switch_state_mode_53xd,
+                                           sizeof(fdt_switch_state_mode_53xd), FALSE, NULL,
+                                           check_none_cmd, ssm);
+        break;
+
     case SCAN_STAGE_GET_IMG:
-        fpi_image_device_report_finger_status(img_dev, TRUE);
-        guint16 payload = 0x0305;
-        goodix_send_write_sensor_register(dev, 556, payload, write_sensor_complete, ssm);
+        goodix_send_write_sensor_register(dev, 556, 0x0305, write_sensor_complete, ssm);
         break;
     }
 }
 
-static void receive_fdt_down_ack(FpDevice* dev, guint8* data, guint16 len,
-                           gpointer ssm, GError* err)
-{
-    if (err) {
-        fpi_ssm_mark_failed(ssm, err);
-        return;
-    }
-
-    // Second FDT down must send a response
-    fdt_switch_state_down_53xd[26] = 0x01;
-    goodix_send_mcu_switch_to_fdt_down(dev, (guint8*) fdt_switch_state_down_53xd,
-                                        sizeof(fdt_switch_state_down_53xd), TRUE, NULL,
-                                        check_none_cmd, ssm);
-}
-
-static void write_sensor_complete(FpDevice *dev, gpointer user_data, GError *error) 
-{
-    if (error) {
-        fp_err("failed to scan: %s (code: %d)", error->message, error->code);
-        fpi_ssm_mark_failed(user_data, error);
-        return;
-    }
-    scan_get_img(dev, user_data);
-}
-
 static void scan_complete(FpiSsm* ssm, FpDevice* dev, GError* error)
 {
+    FpiDeviceGoodixTls53XD* self = FPI_DEVICE_GOODIXTLS53XD(dev);
+
+    self->scan_ssm = NULL;
+
     if (error) {
+        gboolean cancelled = g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+
+        self->waiting_finger_off = FALSE;
+        self->finger_reported = FALSE;
+
+        if (cancelled && (self->deactivating || fpi_device_action_is_cancelled(dev))) {
+            g_clear_error(&error);
+            return;
+        }
         fp_err("failed to scan: %s (code: %d)", error->message, error->code);
         fpi_image_device_session_error(FP_IMAGE_DEVICE(dev), error);
         return;
@@ -710,15 +847,34 @@ static void scan_complete(FpiSsm* ssm, FpDevice* dev, GError* error)
     fp_dbg("finished scan");
 }
 
-static void scan_start(FpiDeviceGoodixTls53XD* dev)
+static void scan_start(FpiDeviceGoodixTls53XD* self, gboolean finger_off)
 {
-    fpi_ssm_start(fpi_ssm_new(FP_DEVICE(dev), scan_run_state, SCAN_STAGE_NUM),
-                  scan_complete);
+    self->waiting_finger_off = finger_off;
+    self->deactivating = FALSE;
+    self->scan_ssm = fpi_ssm_new(FP_DEVICE(self), scan_run_state, SCAN_STAGE_NUM);
+    fpi_ssm_start(self->scan_ssm, scan_complete);
+}
+
+static void goodix53xd_cancel_scan(FpiDeviceGoodixTls53XD* self)
+{
+    FpiSsm* ssm = g_steal_pointer(&self->scan_ssm);
+
+    if (!ssm)
+        return;
+
+    fpi_ssm_mark_failed(ssm, g_error_new_literal(G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                                                 "Operation was cancelled"));
 }
 
 // ---- SCAN SECTION END ----
 
 // ---- DEV SECTION START ----
+
+static void goodix53xd_reset_state(FpiDeviceGoodixTls53XD* self)
+{
+    self->finger_reported = FALSE;
+    self->waiting_finger_off = FALSE;
+}
 
 static void dev_init(FpImageDevice *img_dev) {
   FpDevice *dev = FP_DEVICE(img_dev);
@@ -736,6 +892,9 @@ static void dev_deinit(FpImageDevice *img_dev) {
   FpDevice *dev = FP_DEVICE(img_dev);
   GError *error = NULL;
 
+  goodix53xd_cancel_scan(FPI_DEVICE_GOODIXTLS53XD(img_dev));
+  goodix53xd_reset_state(FPI_DEVICE_GOODIXTLS53XD(img_dev));
+
   if (!goodix_dev_deinit(dev, &error)) {
     fpi_image_device_close_complete(img_dev, error);
     return;
@@ -751,26 +910,33 @@ static void dev_activate(FpImageDevice *img_dev) {
                   activate_complete);
 }
 
-
-
 static void dev_change_state(FpImageDevice* img_dev, FpiImageDeviceState state)
 {
     FpiDeviceGoodixTls53XD* self = FPI_DEVICE_GOODIXTLS53XD(img_dev);
-    G_DEBUG_HERE();
 
-    if (state == FPI_IMAGE_DEVICE_STATE_AWAIT_FINGER_ON) {
-        scan_start(self);
-    }
+    if (fpi_device_action_is_cancelled(FP_DEVICE(img_dev)))
+        return;
+
+    if (state == FPI_IMAGE_DEVICE_STATE_AWAIT_FINGER_ON)
+        scan_start(self, FALSE);
+    else if (state == FPI_IMAGE_DEVICE_STATE_AWAIT_FINGER_OFF && self->finger_reported)
+        scan_start(self, TRUE);
 }
-
-static void goodix53xd_reset_state(FpiDeviceGoodixTls53XD* self) {}
 
 static void dev_deactivate(FpImageDevice *img_dev) {
     FpDevice* dev = FP_DEVICE(img_dev);
-    goodix_reset_state(dev);
+    FpiDeviceGoodixTls53XD* self = FPI_DEVICE_GOODIXTLS53XD(img_dev);
     GError* error = NULL;
+
+    self->deactivating = TRUE;
+    fp_dbg("deactivate: cancel scan");
+    goodix53xd_cancel_scan(self);
+    fp_dbg("deactivate: reset state");
+    goodix_reset_state(dev);
+    fp_dbg("deactivate: shutdown tls");
     goodix_shutdown_tls(dev, &error);
-    goodix53xd_reset_state(FPI_DEVICE_GOODIXTLS53XD(img_dev));
+    fp_dbg("deactivate: tls down");
+    goodix53xd_reset_state(self);
     fpi_image_device_deactivate_complete(img_dev, error);
 }
 
@@ -778,14 +944,26 @@ static void dev_deactivate(FpImageDevice *img_dev) {
 
 static void fpi_device_goodixtls53xd_init(FpiDeviceGoodixTls53XD* self)
 {
-    self->frames = g_slist_alloc();
+    self->scan_ssm = NULL;
+    goodix53xd_reset_state(self);
+}
+
+static void fpi_device_goodixtls53xd_finalize(GObject* object)
+{
+    FpiDeviceGoodixTls53XD* self = FPI_DEVICE_GOODIXTLS53XD(object);
+
+    g_clear_pointer(&self->otp, g_free);
+    G_OBJECT_CLASS(fpi_device_goodixtls53xd_parent_class)->finalize(object);
 }
 
 static void fpi_device_goodixtls53xd_class_init(
     FpiDeviceGoodixTls53XDClass *class) {
+  GObjectClass *object_class = G_OBJECT_CLASS(class);
   FpiDeviceGoodixTlsClass *gx_class = FPI_DEVICE_GOODIXTLS_CLASS(class);
   FpDeviceClass *dev_class = FP_DEVICE_CLASS(class);
   FpImageDeviceClass *img_dev_class = FP_IMAGE_DEVICE_CLASS(class);
+
+  object_class->finalize = fpi_device_goodixtls53xd_finalize;
 
   gx_class->interface = GOODIX_53XD_INTERFACE;
   gx_class->ep_in = GOODIX_53XD_EP_IN;
@@ -799,10 +977,9 @@ static void fpi_device_goodixtls53xd_class_init(
 
   dev_class->scan_type = FP_SCAN_TYPE_PRESS;
 
-  // TODO
   img_dev_class->bz3_threshold = 24;
-  img_dev_class->img_width = GOODIX53XD_WIDTH;
-  img_dev_class->img_height = GOODIX53XD_HEIGHT;
+  img_dev_class->img_width = GOODIX53XD_IMAGE_WIDTH;
+  img_dev_class->img_height = GOODIX53XD_IMAGE_HEIGHT;
 
   img_dev_class->img_open = dev_init;
   img_dev_class->img_close = dev_deinit;
