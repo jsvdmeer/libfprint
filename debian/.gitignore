@@ -1,0 +1,9 @@
+.debhelper/
+*.substvars
+*.log
+files
+debhelper-build-stamp
+libfprint-2-2/
+libfprint-2-dev/
+gir1.2-fprint-2.0/
+tmp/

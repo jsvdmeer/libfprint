@@ -1,0 +1,5 @@
+tar-ignore = "build-53xd"
+tar-ignore = "tools-53xd-*"
+tar-ignore = "obj-*"
+tar-ignore = "build"
+tar-ignore = ".git"

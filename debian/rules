@@ -1,0 +1,15 @@
+#!/usr/bin/make -f
+export DEB_BUILD_MAINT_OPTIONS = hardening=+all
+
+%:
+	dh $@ --buildsystem=meson
+
+override_dh_auto_configure:
+	dh_auto_configure -- -Ddoc=false -Dgtk-examples=false -Dintrospection=true \
+		-Dinstalled-tests=false
+
+# The test suite needs umockdev and recorded device traffic; not run here.
+override_dh_auto_test:
+
+override_dh_makeshlibs:
+	dh_makeshlibs -V'libfprint-2-2 (>= 1:1.94.10)'
