@@ -1167,6 +1167,8 @@ static void fpi_device_goodixtls53xd_class_init(
   dev_class->id_table = id_table;
 
   dev_class->scan_type = FP_SCAN_TYPE_PRESS;
+  /* Passive sensor: no thermal limit, so it can wait on a lock screen. */
+  dev_class->temp_hot_seconds = -1;
 
   dev_class->nr_enroll_stages = GOODIX53XD_ENROLL_STAGES;
   img_dev_class->img_width = GOODIX53XD_IMAGE_WIDTH;
