@@ -240,6 +240,132 @@ fp_image_device_maybe_complete_action (FpImageDevice *self, GError *error)
     }
 }
 
+/* Driver-specific matching (img_match) can be slow, e.g. a correlation over
+ * many enrolled samples. Run it in a thread so the main loop (fprintd's D-Bus
+ * handling, USB callbacks, cancellation) keeps running. */
+typedef struct
+{
+  FpPrint   *print;      /* the scanned print */
+  GPtrArray *templates;  /* candidates to match against */
+  gint       match;      /* index of the matching template, -1 for none */
+} CustomMatch;
+
+static void
+custom_match_free (CustomMatch *m)
+{
+  g_clear_object (&m->print);
+  g_clear_pointer (&m->templates, g_ptr_array_unref);
+  g_free (m);
+}
+
+static void
+custom_match_thread (GTask *task, gpointer source, gpointer task_data,
+                     GCancellable *cancellable)
+{
+  FpImageDevice *self = FP_IMAGE_DEVICE (source);
+  FpImageDeviceClass *cls = FP_IMAGE_DEVICE_GET_CLASS (self);
+  CustomMatch *m = task_data;
+  GError *error = NULL;
+
+  m->match = -1;
+  for (guint i = 0; i < m->templates->len; i++)
+    {
+      FpiMatchResult r;
+
+      if (g_cancellable_set_error_if_cancelled (cancellable, &error))
+        {
+          g_task_return_error (task, error);
+          return;
+        }
+      r = cls->img_match (self, g_ptr_array_index (m->templates, i), m->print, &error);
+      if (error)
+        {
+          g_task_return_error (task, error);
+          return;
+        }
+      if (r == FPI_MATCH_SUCCESS)
+        {
+          m->match = i;
+          break;
+        }
+    }
+  g_task_return_boolean (task, TRUE);
+}
+
+static void
+custom_match_done (GObject *source, GAsyncResult *res, gpointer user_data)
+{
+  FpImageDevice *self = FP_IMAGE_DEVICE (source);
+  FpDevice *device = FP_DEVICE (self);
+  FpImageDevicePrivate *priv = fp_image_device_get_instance_private (self);
+  CustomMatch *m = g_task_get_task_data (G_TASK (res));
+  FpiDeviceAction action = fpi_device_get_current_action (device);
+  GError *error = NULL;
+
+  priv->minutiae_scan_active = FALSE;
+
+  if (!g_task_propagate_boolean (G_TASK (res), &error) &&
+      g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+    {
+      fp_image_device_maybe_complete_action (self, g_steal_pointer (&error));
+      fpi_image_device_deactivate (self, TRUE);
+      return;
+    }
+
+  if (action == FPI_DEVICE_ACTION_VERIFY)
+    {
+      FpiMatchResult result = error ? FPI_MATCH_ERROR :
+                              m->match >= 0 ? FPI_MATCH_SUCCESS : FPI_MATCH_FAIL;
+
+      if (!error || error->domain == FP_DEVICE_RETRY)
+        fpi_device_verify_report (device, result, g_steal_pointer (&m->print),
+                                  g_steal_pointer (&error));
+    }
+  else if (action == FPI_DEVICE_ACTION_IDENTIFY)
+    {
+      FpPrint *match = (!error && m->match >= 0) ?
+                       g_ptr_array_index (m->templates, m->match) : NULL;
+
+      if (!error || error->domain == FP_DEVICE_RETRY)
+        fpi_device_identify_report (device, match, g_steal_pointer (&m->print),
+                                    g_steal_pointer (&error));
+    }
+
+  fp_image_device_maybe_complete_action (self, g_steal_pointer (&error));
+}
+
+static void
+start_custom_match (FpImageDevice *self, FpiDeviceAction action, FpPrint *print)
+{
+  FpDevice *device = FP_DEVICE (self);
+  FpImageDevicePrivate *priv = fp_image_device_get_instance_private (self);
+  g_autoptr(GTask) task = NULL;
+  CustomMatch *m = g_new0 (CustomMatch, 1);
+
+  m->print = print;
+  if (action == FPI_DEVICE_ACTION_VERIFY)
+    {
+      FpPrint *template;
+
+      fpi_device_get_verify_data (device, &template);
+      m->templates = g_ptr_array_new_with_free_func (g_object_unref);
+      g_ptr_array_add (m->templates, g_object_ref (template));
+    }
+  else
+    {
+      GPtrArray *templates;
+
+      fpi_device_get_identify_data (device, &templates);
+      m->templates = g_ptr_array_ref (templates);
+    }
+
+  /* Keep the action from completing until the match is reported. */
+  priv->minutiae_scan_active = TRUE;
+  task = g_task_new (self, fpi_device_get_cancellable (device), custom_match_done, NULL);
+  g_task_set_task_data (task, m, (GDestroyNotify) custom_match_free);
+  g_task_run_in_thread (task, custom_match_thread);
+}
+
 static void
 fpi_image_device_minutiae_detected (GObject *source_object, GAsyncResult *res, gpointer user_data)
 {
@@ -322,6 +448,13 @@ fpi_image_device_minutiae_detected (GObject *source_object, GAsyncResult *res, g
               return;
             }
         }
+    }
+
+  if (custom && print &&
+      (action == FPI_DEVICE_ACTION_VERIFY || action == FPI_DEVICE_ACTION_IDENTIFY))
+    {
+      start_custom_match (self, action, g_steal_pointer (&print));
+      return;
     }
 
   if (action == FPI_DEVICE_ACTION_ENROLL)
