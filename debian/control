@@ -29,13 +29,10 @@ Depends: ${shlibs:Depends}, ${misc:Depends}
 # before replacing a libfprint that uses them instead of silently breaking.
 Breaks: libfprint-2-tod1
 Description: fingerprint library (with Goodix TLS 53xd support)
- libfprint with the community goodixtls drivers, including a working driver
- for the Goodix 53xd (27c6:538d) sensor with a correlation matcher suited to
- its small area. Replaces the distribution's libfprint-2-2; fprintd and
- libpam-fprintd work with it unchanged.
+ libfprint with the goodixtls drivers, including the Goodix 53xd
+ (27c6:538d). Replaces the distribution's libfprint-2-2.
  .
- It does not support proprietary TOD drivers (libfprint-2-tod1-*): do not
- install it if your sensor needs one.
+ Not compatible with TOD drivers (libfprint-2-tod1-*).
 
 Package: libfprint-2-dev
 Section: libdevel
