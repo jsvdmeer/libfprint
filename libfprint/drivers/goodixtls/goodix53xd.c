@@ -85,6 +85,15 @@
 #define GOODIX53XD_MIN_OVERLAP 1200           // pixels in common for a match
 #define GOODIX53XD_FULL_OVERLAP 3500          // smaller overlaps are discounted
 #define GOODIX53XD_MATCH_THRESHOLD_DEFAULT 60 // percent correlation
+// Ridge clarity (g53_sample_quality, percent) a scan needs; enrollment is stricter.
+#define GOODIX53XD_ENROLL_QUALITY_DEFAULT 45
+#define GOODIX53XD_VERIFY_QUALITY_DEFAULT 40
+// Learning: a scan that matches with at least LEARN_THRESHOLD but below
+// LEARN_DUPLICATE is kept next to the print (up to LEARN_MAX, oldest dropped).
+#define GOODIX53XD_LEARN_THRESHOLD_DEFAULT 72
+#define GOODIX53XD_LEARN_DUPLICATE 85
+#define GOODIX53XD_LEARN_MAX 10
+#define GOODIX53XD_LEARN_MAGIC "G53L"
 
 typedef unsigned short Goodix53xdPix;
 
@@ -1053,7 +1062,9 @@ static gboolean dev_print_from_image(FpImageDevice* dev, FpImage* image,
                                      FpPrint* print, GError** error)
 {
     const guint8* sample = g_object_get_data(G_OBJECT(image), GOODIX53XD_SAMPLE_KEY);
-    guint coverage;
+    guint coverage, min_quality;
+    gboolean enrolling;
+    gfloat quality;
 
     if (!sample) {
         g_set_error(error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL,
@@ -1062,9 +1073,19 @@ static gboolean dev_print_from_image(FpImageDevice* dev, FpImage* image,
     }
 
     coverage = g53_sample_coverage(sample);
-    fp_dbg("sample coverage %u px", coverage);
+    quality = g53_sample_quality(sample);
+    enrolling = fpi_device_get_current_action(FP_DEVICE(dev)) == FPI_DEVICE_ACTION_ENROLL;
+    min_quality = enrolling ?
+        goodix53xd_env_uint("GOODIX53XD_ENROLL_QUALITY", GOODIX53XD_ENROLL_QUALITY_DEFAULT) :
+        goodix53xd_env_uint("GOODIX53XD_VERIFY_QUALITY", GOODIX53XD_VERIFY_QUALITY_DEFAULT);
+    fp_dbg("sample coverage %u px, quality %.2f", coverage, quality);
     if (coverage < GOODIX53XD_MIN_COVERAGE) {
         g_propagate_error(error, fpi_device_retry_new(FP_DEVICE_RETRY_CENTER_FINGER));
+        return FALSE;
+    }
+    if (quality * 100.f < min_quality) {
+        fp_info("scan rejected: ridge quality %.2f below %.2f", quality, min_quality / 100.f);
+        g_propagate_error(error, fpi_device_retry_new(FP_DEVICE_RETRY_GENERAL));
         return FALSE;
     }
 
@@ -1096,13 +1117,80 @@ static void dev_print_merge(FpImageDevice* dev, FpPrint* enroll_print, FpPrint* 
                  NULL);
 }
 
+// Learned samples live next to fprintd's prints, keyed by a hash of the
+// enrolled samples (so enrolling again starts afresh). Only when running
+// under systemd with a state directory, i.e. inside fprintd.
+static gchar* goodix53xd_learn_path(const guint8* tmpl, guint n_tmpl)
+{
+    const gchar* state = g_getenv("STATE_DIRECTORY");
+    g_autofree gchar* hash = NULL;
+    g_autofree gchar* dir = NULL;
+
+    if (!state || !*state || strchr(state, ':'))
+        return NULL;
+    dir = g_build_filename(state, ".goodix53xd-learned", NULL);
+    if (g_mkdir_with_parents(dir, 0700) < 0)
+        return NULL;
+    hash = g_compute_checksum_for_data(G_CHECKSUM_SHA256, tmpl,
+                                       (gsize) n_tmpl * G53_SAMPLE_SIZE);
+    return g_build_filename(dir, hash, NULL);
+}
+
+// Returns the learned samples for a print (possibly none).
+static guint8* goodix53xd_learn_load(const gchar* path, guint* n)
+{
+    g_autofree gchar* data = NULL;
+    gsize len = 0;
+    guint16 version, count;
+
+    *n = 0;
+    if (!path || !g_file_get_contents(path, &data, &len, NULL) || len < 8 ||
+        memcmp(data, GOODIX53XD_LEARN_MAGIC, 4) != 0)
+        return NULL;
+    memcpy(&version, data + 4, 2);
+    memcpy(&count, data + 6, 2);
+    if (version != GOODIX53XD_PRINT_VERSION || count > GOODIX53XD_LEARN_MAX ||
+        len != 8 + (gsize) count * G53_SAMPLE_SIZE)
+        return NULL;
+    *n = count;
+    return count ? g_memdup2(data + 8, len - 8) : NULL;
+}
+
+static void goodix53xd_learn_add(const gchar* path, const guint8* learned, guint n,
+                                 const guint8* sample)
+{
+    const guint keep = MIN(n, GOODIX53XD_LEARN_MAX - 1);
+    const guint16 version = GOODIX53XD_PRINT_VERSION, count = keep + 1;
+    g_autoptr(GByteArray) out = g_byte_array_new();
+    g_autoptr(GError) error = NULL;
+
+    g_byte_array_append(out, (const guint8*) GOODIX53XD_LEARN_MAGIC, 4);
+    g_byte_array_append(out, (const guint8*) &version, 2);
+    g_byte_array_append(out, (const guint8*) &count, 2);
+    if (keep)
+        g_byte_array_append(out, learned + (gsize) (n - keep) * G53_SAMPLE_SIZE,
+                            keep * G53_SAMPLE_SIZE);
+    g_byte_array_append(out, sample, G53_SAMPLE_SIZE);
+    if (!g_file_set_contents_full(path, (const gchar*) out->data, out->len,
+                                  G_FILE_SET_CONTENTS_CONSISTENT, 0600, &error))
+        fp_warn("could not store a learned sample: %s", error->message);
+    else
+        fp_dbg("learned a sample (%u kept)", (guint) count);
+}
+
 static FpiMatchResult dev_match(FpImageDevice* dev, FpPrint* template,
                                 FpPrint* print, GError** error)
 {
     const gfloat threshold =
         goodix53xd_env_uint("GOODIX53XD_MATCH_THRESHOLD",
                             GOODIX53XD_MATCH_THRESHOLD_DEFAULT) / 100.f;
-    guint n_tmpl, n_probe;
+    const gfloat learn_threshold =
+        goodix53xd_env_uint("GOODIX53XD_LEARN_THRESHOLD",
+                            GOODIX53XD_LEARN_THRESHOLD_DEFAULT) / 100.f;
+    guint n_tmpl, n_probe, n_learned = 0;
+    g_autofree gchar* learn_path = NULL;
+    g_autofree guint8* learned = NULL;
+    g_autofree guint8* all = NULL;
     g_autofree guint8* tmpl = goodix53xd_print_samples(template, &n_tmpl);
     g_autofree guint8* probe = goodix53xd_print_samples(print, &n_probe);
     gint64 start;
@@ -1120,11 +1208,26 @@ static FpiMatchResult dev_match(FpImageDevice* dev, FpPrint* template,
         return FPI_MATCH_ERROR;
     }
 
+    learn_path = goodix53xd_learn_path(tmpl, n_tmpl);
+    learned = goodix53xd_learn_load(learn_path, &n_learned);
+    all = g_malloc((gsize) (n_tmpl + n_learned) * G53_SAMPLE_SIZE);
+    memcpy(all, tmpl, (gsize) n_tmpl * G53_SAMPLE_SIZE);
+    if (n_learned)
+        memcpy(all + (gsize) n_tmpl * G53_SAMPLE_SIZE, learned,
+               (gsize) n_learned * G53_SAMPLE_SIZE);
+
+    // Search up to the duplicate level, so learning sees the real best score.
     start = g_get_monotonic_time();
-    score = g53_match(tmpl, n_tmpl, probe, GOODIX53XD_MIN_OVERLAP,
-                      GOODIX53XD_FULL_OVERLAP, threshold);
-    fp_info("match score %.3f, threshold %.2f, %u enrolled samples, %" G_GINT64_FORMAT " ms",
-            score, threshold, n_tmpl, (g_get_monotonic_time() - start) / 1000);
+    score = g53_match(all, n_tmpl + n_learned, probe, GOODIX53XD_MIN_OVERLAP,
+                      GOODIX53XD_FULL_OVERLAP,
+                      learn_path ? GOODIX53XD_LEARN_DUPLICATE / 100.f : threshold);
+    fp_info("match score %.3f, threshold %.2f, %u enrolled + %u learned samples, %"
+            G_GINT64_FORMAT " ms", score, threshold, n_tmpl, n_learned,
+            (g_get_monotonic_time() - start) / 1000);
+
+    if (learn_path && score >= learn_threshold && score >= threshold &&
+        score < GOODIX53XD_LEARN_DUPLICATE / 100.f)
+        goodix53xd_learn_add(learn_path, learned, n_learned, probe);
 
     return score >= threshold ? FPI_MATCH_SUCCESS : FPI_MATCH_FAIL;
 }
