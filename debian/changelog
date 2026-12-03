@@ -3,7 +3,7 @@ libfprint (1:1.94.10+goodix53xd3~noble1) noble; urgency=medium
   * Image devices: run driver-specific matching in a thread, so fprintd is
     not blocked while many enrolled samples are compared.
 
- -- jvdm <jvdm@users.noreply.github.com>  Wed, 02 Dec 2026 22:50:48 -0500
+ -- Johan van der Meer <johan01.meer@protonmail.com>  Wed, 02 Dec 2026 22:50:48 -0500
 
 libfprint (1:1.94.10+goodix53xd2~noble1) noble; urgency=medium
 

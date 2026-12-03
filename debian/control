@@ -1,7 +1,7 @@
 Source: libfprint
 Section: libs
 Priority: optional
-Maintainer: jvdm <jvdm@users.noreply.github.com>
+Maintainer: Johan van der Meer <johan01.meer@protonmail.com>
 Build-Depends: debhelper-compat (= 13),
                meson (>= 0.59),
                pkgconf,
