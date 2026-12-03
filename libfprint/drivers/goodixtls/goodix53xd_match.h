@@ -26,6 +26,9 @@
  */
 void g53_sample_from_frame (const guint16 *frame, guint8 *sample);
 
+/* Ridge clarity of a sample, 0..1 (orientation coherence). */
+float g53_sample_quality (const guint8 *sample);
+
 /* Number of non-masked pixels in a sample. */
 guint g53_sample_coverage (const guint8 *sample);
 

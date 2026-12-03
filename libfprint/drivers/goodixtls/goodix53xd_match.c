@@ -208,6 +208,48 @@ g53_sample_from_frame (const guint16 *frame, guint8 *sample)
       }
 }
 
+float
+g53_sample_quality (const guint8 *sample)
+{
+  /* Mean ridge orientation coherence of the structure tensor: close to 1
+   * for clear parallel ridges, low for blobs and noise. */
+  static const float smooth[3] = { 1, 2, 1 }, diff[3] = { -1, 0, 1 };
+  float v[W * H], t[W * H], gx[W * H], gy[W * H], xx[W * H], yy[W * H], xy[W * H];
+  double sum = 0;
+  int n = 0;
+
+  for (int i = 0; i < W * H; i++)
+    v[i] = sample[i] ? sample[i] - 128.f : 0.f;
+
+  /* Sobel, like scipy.ndimage.sobel: derivative on one axis, [1 2 1] on the other. */
+  convolve_axis (v, t, diff, 1, 1);
+  convolve_axis (t, gx, smooth, 1, 0);
+  convolve_axis (v, t, smooth, 1, 1);
+  convolve_axis (t, gy, diff, 1, 0);
+
+  for (int i = 0; i < W * H; i++)
+    {
+      v[i] = gx[i] * gx[i];
+      t[i] = gy[i] * gy[i];
+    }
+  gauss_filter (v, xx, 4.f);
+  gauss_filter (t, yy, 4.f);
+  for (int i = 0; i < W * H; i++)
+    v[i] = gx[i] * gy[i];
+  gauss_filter (v, xy, 4.f);
+
+  for (int y = 8; y < H - 8; y++)
+    for (int x = 8; x < W - 8; x++)
+      {
+        const int i = x + y * W;
+        const float d = xx[i] - yy[i];
+
+        sum += sqrtf (d * d + 4.f * xy[i] * xy[i]) / (xx[i] + yy[i] + 1e-6f);
+        n++;
+      }
+  return (float) (sum / n);
+}
+
 guint
 g53_sample_coverage (const guint8 *sample)
 {

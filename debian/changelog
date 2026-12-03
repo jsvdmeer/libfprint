@@ -1,3 +1,12 @@
+libfprint (1:1.94.10+goodix53xd5~noble1) noble; urgency=medium
+
+  * goodixtls53xd: reject scans without clear ridges (stricter while
+    enrolling).
+  * goodixtls53xd: keep up to 10 strongly matching scans next to each
+    print, so it adapts to how the finger is usually placed.
+
+ -- Johan van der Meer <johan01.meer@protonmail.com>  Thu, 03 Dec 2026 13:02:17 -0500
+
 libfprint (1:1.94.10+goodix53xd4~noble1) noble; urgency=medium
 
   * goodixtls53xd: disable the simulated overheating limit, so the
