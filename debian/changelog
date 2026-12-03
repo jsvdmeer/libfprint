@@ -1,3 +1,12 @@
+libfprint (1:1.94.10+goodix53xd2~noble1) noble; urgency=medium
+
+  * goodixtls53xd: cancel a pending delayed transition when a scan is stopped,
+    stop waiting for finger-off after 5 s, reject oversized stored prints.
+  * Packaging: gir dependencies, Breaks: libfprint-2-tod1, fail the build if a
+    goodixtls driver is missing.
+
+ -- jvdm <jvdm@users.noreply.github.com>  Wed, 02 Dec 2026 22:32:44 -0500
+
 libfprint (1:1.94.10+goodix53xd1~noble1) noble; urgency=medium
 
   * goodixtls53xd: fix TLS key, software finger detection, finger-off and
