@@ -6,4 +6,4 @@ libfprint (1:1.94.10+goodix53xd1~noble1) noble; urgency=medium
     match it), 20 enroll stages, capture after firm contact.
   * Image devices: optional driver-specific matching hooks.
 
- -- jvdm <jvdm@users.noreply.github.com>  Wed, 02 Dec 2026 18:40:00 -0500
+ -- jvdm <jvdm@users.noreply.github.com>  Wed, 02 Dec 2026 22:22:54 -0500

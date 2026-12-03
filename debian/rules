@@ -8,7 +8,16 @@ override_dh_auto_configure:
 	dh_auto_configure -- -Ddoc=false -Dgtk-examples=false -Dintrospection=true \
 		-Dinstalled-tests=false
 
-# The test suite needs umockdev and recorded device traffic; not run here.
+# Make sure the drivers this package is about were really built (their
+# dependencies are optional in meson, so a missing one would drop them).
+override_dh_auto_install:
+	dh_auto_install
+	for d in goodixtls53xd goodixtls511 goodixtls52xd; do \
+		strings debian/tmp/usr/lib/$(DEB_HOST_MULTIARCH)/libfprint-2.so.2.0.0 | grep -q "$$d" || \
+		{ echo "driver $$d missing from the build"; exit 1; }; \
+	done
+
+# The full test suite needs umockdev and recorded device traffic; not run here.
 override_dh_auto_test:
 
 override_dh_makeshlibs:

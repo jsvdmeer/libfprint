@@ -4,8 +4,16 @@ Source: https://gitlab.freedesktop.org/libfprint/libfprint
 
 Files: *
 Copyright: 2007-2024 libfprint authors (see AUTHORS and source headers)
-           2021-2023 goodixtls contributors (Infinytum and others)
+           2021-2023 goodixtls contributors (Infinytum, djnz00 and others)
            2026 jvdm
+License: LGPL-2.1+
+
+Files: libfprint/nbis/*
+Copyright: NIST (National Institute of Standards and Technology)
+License: public-domain
+ NBIS was developed by NIST, a U.S. government agency, and is in the public
+ domain in the United States.
+
 License: LGPL-2.1+
  This library is free software; you can redistribute it and/or
  modify it under the terms of the GNU Lesser General Public

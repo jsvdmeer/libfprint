@@ -13,6 +13,7 @@ Build-Depends: debhelper-compat (= 13),
                libcairo2-dev,
                gobject-introspection,
                libgirepository1.0-dev,
+               dh-sequence-gir,
                systemd-dev | systemd,
                udev
 Standards-Version: 4.6.2
@@ -24,11 +25,17 @@ Package: libfprint-2-2
 Architecture: linux-any
 Multi-Arch: same
 Depends: ${shlibs:Depends}, ${misc:Depends}
+# This build does not load proprietary "Touch OEM Drivers" (TOD); make apt ask
+# before replacing a libfprint that uses them instead of silently breaking.
+Breaks: libfprint-2-tod1
 Description: fingerprint library (with Goodix TLS 53xd support)
  libfprint with the community goodixtls drivers, including a working driver
  for the Goodix 53xd (27c6:538d) sensor with a correlation matcher suited to
  its small area. Replaces the distribution's libfprint-2-2; fprintd and
  libpam-fprintd work with it unchanged.
+ .
+ It does not support proprietary TOD drivers (libfprint-2-tod1-*): do not
+ install it if your sensor needs one.
 
 Package: libfprint-2-dev
 Section: libdevel
@@ -43,6 +50,6 @@ Package: gir1.2-fprint-2.0
 Section: introspection
 Architecture: linux-any
 Multi-Arch: same
-Depends: ${gir:Depends}, ${misc:Depends}
+Depends: libfprint-2-2 (= ${binary:Version}), ${gir:Depends}, ${misc:Depends}
 Description: fingerprint library - GObject introspection data
  Typelib for using libfprint with Goodix TLS support from other languages.

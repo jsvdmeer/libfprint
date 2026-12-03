@@ -1,3 +1,4 @@
+tar-ignore
 tar-ignore = "build-53xd"
 tar-ignore = "tools-53xd-*"
 tar-ignore = "obj-*"
