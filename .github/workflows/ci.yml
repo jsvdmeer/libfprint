@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    name: Build and test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential meson ninja-build pkgconf libglib2.0-dev libgusb-dev \
+            libgudev-1.0-dev libssl-dev libpixman-1-dev libcairo2-dev \
+            gobject-introspection libgirepository1.0-dev systemd-dev udev
+      - name: Build
+        run: |
+          meson setup build -Ddoc=false -Dgtk-examples=false -Dinstalled-tests=false
+          ninja -C build
+      - name: Goodix drivers are built
+        run: |
+          for d in goodixtls53xd goodixtls511 goodixtls52xd; do
+            strings build/libfprint/libfprint-2.so.2.0.0 | grep -q "$d"
+          done
+      - name: Unit tests
+        run: meson test -C build --suite unit-tests --print-errorlogs
+
+  package:
+    name: Debian package
+    needs: test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends devscripts equivs
+          sudo mk-build-deps --install --remove --tool "apt-get -y --no-install-recommends" debian/control
+      - name: Build package
+        run: |
+          dpkg-buildpackage -us -uc -b
+          mkdir -p dist && mv ../*.deb dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deb
+          path: dist/*.deb

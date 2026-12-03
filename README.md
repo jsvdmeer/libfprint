@@ -1,139 +1,54 @@
-<div align="center">
+# libfprint with Goodix 53xd support
 
-# LibFPrint
+[![CI](https://github.com/jsvdmeer/libfprint/actions/workflows/ci.yml/badge.svg?branch=goodix53xd)](https://github.com/jsvdmeer/libfprint/actions/workflows/ci.yml?query=branch%3Agoodix53xd)
+[![License: LGPL v2.1+](https://img.shields.io/badge/license-LGPL--2.1%2B-blue)](COPYING)
 
-*LibFPrint is part of the **[FPrint][Website]** project.*
+[libfprint](https://fprint.freedesktop.org/) with a working driver for the
+**Goodix 53xd** fingerprint sensor (`27c6:538d`, e.g. in Dell and HP laptops),
+packaged for Ubuntu 24.04 / Linux Mint 22.
 
-<br/>
+## Features
 
-[![Button Website]][Website]
-[![Button Documentation]][Documentation]
+- Reliable finger detection: no phantom touches, finger-off detected.
+- A correlation matcher made for the small 53xd sensor (the standard NBIS
+  matcher cannot match it).
+- Works with the normal `fprintd`, `libpam-fprintd` and
+  [fingerprint-unlock](https://github.com/jsvdmeer/fingerprint-unlock).
+- Also contains the other community goodixtls drivers (511, 52xd).
 
-[![Button Supported]][Supported]
-[![Button Unsupported]][Unsupported]
+## Install
 
-[![Button Contribute]][Contribute]
-[![Button Contributors]][Contributors]
-
-</div>
-
-## Goodix TLS fork status
-
-This fork carries the Goodix TLS driver family used for current 52xd/521d
-Linux interoperability work. The active production target is the Goodix
-`27c6:521d` USB reader using stock `GFUSB_GM168SEC_APP_10034` firmware through
-the `goodixtls52xd` driver. The tree also keeps the related `goodixtls511` and
-`goodixtls53xd` drivers wired into the default driver set.
-
-The 521d path is intended to work without setting an external
-`LIBFPRINT_GOODIXTLS_PSK_HEX` value for the stock 10034 firmware.
-
-## Build and test this fork
-
-For a focused Goodix 52xd build:
-
-```sh
-meson setup build -Ddrivers=goodixtls52xd
-ninja -C build
-meson test -C build --print-errorlogs
+```bash
+sudo add-apt-repository ppa:jsvdmeer/fingerprint
+sudo apt install libfprint-2-2 fprintd
 ```
 
-For the default driver build:
+Then enroll again (`fprintd-enroll` or the
+[fingerprint-unlock](https://github.com/jsvdmeer/fingerprint-unlock) app):
+prints from other drivers do not work with this matcher.
 
-```sh
-meson setup build-default -Ddrivers=default
-ninja -C build-default
-meson test -C build-default --print-errorlogs
+Not for laptops that need a proprietary "TOD" driver (`libfprint-2-tod1-*`):
+this build cannot load those.
+
+## Build from source
+
+```bash
+sudo apt install build-essential debhelper devscripts equivs
+sudo mk-build-deps --install --remove debian/control
+dpkg-buildpackage -us -uc -b
+sudo apt install ../libfprint-2-2_*.deb ../gir1.2-fprint-2.0_*.deb
 ```
 
-Useful focused checks for the Goodix TLS work are:
+Or just the library: `meson setup build && ninja -C build && meson test -C build --suite unit-tests`.
 
-```sh
-meson test -C build goodixtls52xd-frame goodixtls-protocol --print-errorlogs
-```
+## Branches
 
-The synthetic enroll/verify soak is intentionally biometric-free and uses the
-virtual-device test path:
+- `goodix53xd`: driver + Debian packaging (this branch)
+- `fix/53xd-finger-detect`: only the driver changes, on top of
+  [djnz00/libfprint](https://github.com/djnz00/libfprint)
 
-```sh
-meson setup build-synthetic -Ddrivers=virtual_device,virtual_device_storage
-ninja -C build-synthetic
-FP_SYNTHETIC_SOAK_ITERATIONS=20 meson test -C build-synthetic \
-  'VirtualDevice.test_enroll_verify_soak' --print-errorlogs
-```
-
-Hardware-in-the-loop testing requires a real finger and must keep raw captures,
-logs, enrolled-print artifacts, and biometric images out of git.
-
-## History
-
-**LibFPrint** was originally developed as part of an
-academic project at the **[University Of Manchester]**.
-
-It aimed to hide the differences between consumer
-fingerprint scanners and provide a single uniform
-API to application developers.
-
-## Goal
-
-The ultimate goal of the **FPrint** project is to make
-fingerprint scanners widely and easily usable under
-common Linux environments.
+Upstream libfprint documentation: [README-libfprint.md](README-libfprint.md).
 
 ## License
 
-`Section 6` of the license states that for compiled works that use
-this library, such works must include **LibFPrint** copyright notices
-alongside the copyright notices for the other parts of the work.
-
-**LibFPrint** includes code from **NIST's** **[NBIS]** software distribution.
-
-We include **Bozorth3** from the **[US Export Controlled]**
-distribution, which we have determined to be fine
-being shipped in an open source project.
-
-## Get in *touch*
-
- - [IRC] - `#fprint` @ `irc.oftc.net`
- - [Matrix] - `#fprint:matrix.org` bridged to the IRC channel
- - [MailingList] - low traffic, not much used these days
-
-<br/>
-
-<div align="right">
-
-[![Badge License]][License]
-
-</div>
-
-<!----------------------------------------------------------------------------->
-
-[Documentation]: https://fprint.freedesktop.org/libfprint-dev/
-[Contributors]: https://gitlab.freedesktop.org/libfprint/libfprint/-/graphs/master
-[Unsupported]: https://gitlab.freedesktop.org/libfprint/wiki/-/wikis/Unsupported-Devices
-[Supported]: https://fprint.freedesktop.org/supported-devices.html
-[Website]: https://fprint.freedesktop.org/
-[MailingList]: https://lists.freedesktop.org/mailman/listinfo/fprint
-[IRC]: ircs://irc.oftc.net:6697/#fprint
-[Matrix]: https://matrix.to/#/#fprint:matrix.org
-
-[Contribute]: ./HACKING.md
-[License]: ./COPYING
-
-[University Of Manchester]: https://www.manchester.ac.uk/
-[US Export Controlled]: https://fprint.freedesktop.org/us-export-control.html
-[NBIS]: http://fingerprint.nist.gov/NBIS/index.html
-
-
-<!---------------------------------[ Badges ]---------------------------------->
-
-[Badge License]: https://img.shields.io/badge/License-LGPL2.1-015d93.svg?style=for-the-badge&labelColor=blue
-
-<!---------------------------------[ Buttons ]--------------------------------->
-
-[Button Documentation]: https://img.shields.io/badge/Documentation-04ACE6?style=for-the-badge&logoColor=white&logo=BookStack
-[Button Contributors]: https://img.shields.io/badge/Contributors-FF4F8B?style=for-the-badge&logoColor=white&logo=ActiGraph
-[Button Unsupported]: https://img.shields.io/badge/Unsupported_Devices-EF2D5E?style=for-the-badge&logoColor=white&logo=AdBlock
-[Button Contribute]: https://img.shields.io/badge/Contribute-66459B?style=for-the-badge&logoColor=white&logo=Git
-[Button Supported]: https://img.shields.io/badge/Supported_Devices-428813?style=for-the-badge&logoColor=white&logo=AdGuard
-[Button Website]: https://img.shields.io/badge/Homepage-3B80AE?style=for-the-badge&logoColor=white&logo=freedesktopDotOrg
+[LGPL-2.1-or-later](COPYING)
