@@ -307,6 +307,9 @@ fpi_image_device_minutiae_detected (GObject *source_object, GAsyncResult *res, g
           fpi_print_set_type (print, FPI_PRINT_NBIS);
           ok = fpi_print_add_from_image (print, image, &error);
         }
+      if (!ok && !error)
+        error = fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
+                                          "Driver could not create a print");
       if (!ok)
         {
           g_clear_object (&print);

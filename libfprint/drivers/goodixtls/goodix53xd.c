@@ -68,6 +68,11 @@
 #define GOODIX53XD_MIN_COVER_PCT_DEFAULT 40   // covered blocks needed for a finger
 #define GOODIX53XD_FDT_TIMEOUT_MS 1500
 #define GOODIX53XD_OFF_POLL_MS 100
+// Give up waiting for the finger to lift after this long (a smudge or a
+// resting finger must not block the action forever).
+#define GOODIX53XD_OFF_MAX_MS 5000
+// Finger-off uses a lower coverage than finger-on (hysteresis).
+#define GOODIX53XD_OFF_COVER_PCT 20
 // Contact gets firmer during the first few hundred ms; capture after that.
 #define GOODIX53XD_SETTLE_MS_DEFAULT 250
 
@@ -92,6 +97,8 @@ struct _FpiDeviceGoodixTls53XD {
   gboolean finger_reported;
   gboolean waiting_finger_off;
   gboolean settling;          // finger seen, waiting for firm contact
+  gboolean delay_pending;     // a delayed SSM state change is scheduled
+  guint off_polls;            // frames polled while waiting for finger-off
   gboolean deactivating;
 
   // Last frame seen without a finger: the sensor's fixed pattern.
@@ -264,7 +271,9 @@ static void check_powerdown_scan_freq(FpDevice* dev, gboolean success,
                             g_error_new(FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
                                         "failed to set powerdown freq"));
     }
-    fpi_ssm_next_state(user_data);
+    else {
+        fpi_ssm_next_state(user_data);
+    }
 }
 
 enum otp_write_states {
@@ -702,13 +711,21 @@ static void scan_on_read_img(FpDevice* dev, guint8* data, guint16 len,
            stats.grad, stats.covered, stats.blocks, finger);
 
     if (self->waiting_finger_off) {
-        if (finger) {
+        const gboolean still_on =
+            stats.covered * 100 >= GOODIX53XD_OFF_COVER_PCT * stats.blocks;
+
+        self->off_polls++;
+        if (still_on && self->off_polls * GOODIX53XD_OFF_POLL_MS < GOODIX53XD_OFF_MAX_MS) {
             goodix53xd_dump(frame, "hold");
             // Still on the sensor: poll again after a short pause.
+            self->delay_pending = TRUE;
             fpi_ssm_jump_to_state_delayed(ssm, SCAN_STAGE_SWITCH_TO_FDT_MODE,
                                           GOODIX53XD_OFF_POLL_MS);
             return;
         }
+        if (still_on)
+            fp_dbg("finger still detected after %u ms, reporting it lifted",
+                   GOODIX53XD_OFF_MAX_MS);
         self->waiting_finger_off = FALSE;
         self->finger_reported = FALSE;
         fpi_ssm_next_state(ssm);
@@ -736,6 +753,7 @@ static void scan_on_read_img(FpDevice* dev, guint8* data, guint16 len,
         if (settle_ms > 0) {
             goodix53xd_dump(frame, "touch");
             self->settling = TRUE;
+            self->delay_pending = TRUE;
             fpi_ssm_jump_to_state_delayed(ssm, SCAN_STAGE_SWITCH_TO_FDT_MODE, settle_ms);
             return;
         }
@@ -828,6 +846,8 @@ static void scan_run_state(FpiSsm* ssm, FpDevice* dev)
 {
     FpiDeviceGoodixTls53XD* self = FPI_DEVICE_GOODIXTLS53XD(dev);
 
+    self->delay_pending = FALSE;  // a delayed transition (if any) has fired
+
     switch (fpi_ssm_get_cur_state(ssm)) {
     case SCAN_STAGE_SWITCH_TO_FDT_DOWN:
         // Finger-off polling skips FDT: sample the sensor directly.
@@ -889,6 +909,8 @@ static void scan_start(FpiDeviceGoodixTls53XD* self, gboolean finger_off)
 {
     self->waiting_finger_off = finger_off;
     self->settling = FALSE;
+    self->delay_pending = FALSE;
+    self->off_polls = 0;
     self->deactivating = FALSE;
     self->scan_ssm = fpi_ssm_new(FP_DEVICE(self), scan_run_state, SCAN_STAGE_NUM);
     fpi_ssm_start(self->scan_ssm, scan_complete);
@@ -901,6 +923,12 @@ static void goodix53xd_cancel_scan(FpiDeviceGoodixTls53XD* self)
     if (!ssm)
         return;
 
+    // A pending delayed transition must be cancelled first, completing the
+    // SSM with it still scheduled is a programming error in fpi-ssm.
+    if (self->delay_pending) {
+        fpi_ssm_cancel_delayed_state_change(ssm);
+        self->delay_pending = FALSE;
+    }
     fpi_ssm_mark_failed(ssm, g_error_new_literal(G_IO_ERROR, G_IO_ERROR_CANCELLED,
                                                  "Operation was cancelled"));
 }
@@ -914,6 +942,8 @@ static void goodix53xd_reset_state(FpiDeviceGoodixTls53XD* self)
     self->finger_reported = FALSE;
     self->waiting_finger_off = FALSE;
     self->settling = FALSE;
+    self->delay_pending = FALSE;
+    self->off_polls = 0;
 }
 
 static void dev_init(FpImageDevice *img_dev) {
@@ -983,6 +1013,8 @@ static void dev_deactivate(FpImageDevice *img_dev) {
 // ---- MATCHER SECTION START ----
 
 // Print data: (q version, ay samples), samples are G53_SAMPLE_SIZE each.
+// Bump GOODIX53XD_PRINT_VERSION whenever g53_sample_from_frame() or the
+// sample encoding changes: old templates would silently match worse.
 static GVariant* goodix53xd_samples_variant(const guint8* data, gsize len)
 {
     return g_variant_new("(q@ay)", GOODIX53XD_PRINT_VERSION,
@@ -1007,8 +1039,11 @@ static guint8* goodix53xd_print_samples(FpPrint* print, guint* n_samples)
 
     g_variant_get(data, "(q@ay)", &version, &bytes);
     raw = g_variant_get_fixed_array(bytes, &len, 1);
-    if (version != GOODIX53XD_PRINT_VERSION || len == 0 || len % G53_SAMPLE_SIZE)
+    if (version != GOODIX53XD_PRINT_VERSION || len == 0 || len % G53_SAMPLE_SIZE ||
+        len / G53_SAMPLE_SIZE > GOODIX53XD_MAX_SAMPLES) {
+        fp_warn("ignoring print data with an unexpected format or size");
         return NULL;
+    }
 
     *n_samples = len / G53_SAMPLE_SIZE;
     return g_memdup2(raw, len);

@@ -196,6 +196,10 @@ fp_image_device_constructed (GObject *obj)
   FpImageDevicePrivate *priv = fp_image_device_get_instance_private (self);
   FpImageDeviceClass *cls = FP_IMAGE_DEVICE_GET_CLASS (self);
 
+  /* Driver matching hooks come as a set. */
+  g_assert ((cls->img_match == NULL) == (cls->img_print_from_image == NULL) &&
+            (cls->img_match == NULL) == (cls->img_print_merge == NULL));
+
   /* Set default threshold. */
   priv->bz3_threshold = BOZORTH3_DEFAULT_THRESHOLD;
   if (cls->bz3_threshold > 0)
